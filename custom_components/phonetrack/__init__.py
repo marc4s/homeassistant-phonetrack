@@ -1,12 +1,20 @@
-"""The phonetrack component."""
+"""The PhoneTrack integration."""
+
+from __future__ import annotations
+
 import logging
-from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 
-from .const import DOMAIN
+from .const import (
+    CONF_DEVICES,
+    CONF_RECONNECT_INTERVAL,
+    DEFAULT_RECONNECT_INTERVAL,
+    DOMAIN,
+)
+from .device_tracker import PhoneTrackDataUpdateCoordinator
 
 PLATFORMS = [Platform.DEVICE_TRACKER, Platform.SENSOR]
 _LOGGER = logging.getLogger(__name__)
@@ -14,44 +22,28 @@ _LOGGER = logging.getLogger(__name__)
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up PhoneTrack from a config entry."""
-    _LOGGER.debug("Setting up PhoneTrack entry: %s", entry.entry_id)
-    _LOGGER.debug("Entry data: %s", entry.data)
+    # One coordinator per entry, shared by all platforms
+    coordinator = PhoneTrackDataUpdateCoordinator(hass, entry)
+    await coordinator.async_config_entry_first_refresh()
 
-    hass.data.setdefault(DOMAIN, {})
-    hass.data[DOMAIN][entry.entry_id] = entry.data
-
-    # Set up the device tracker platform
-    try:
-        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-        _LOGGER.info("PhoneTrack integration setup completed successfully")
-    except Exception as err:  # pylint: disable=broad-except
-        _LOGGER.exception(
-            "Failed to set up PhoneTrack platform: %s", err
-        )
-        raise
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
 
     entry.async_on_unload(entry.add_update_listener(async_update_options))
 
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
-    _LOGGER.debug("Unloading PhoneTrack entry: %s", entry.entry_id)
-    try:
-        if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
-            hass.data[DOMAIN].pop(entry.entry_id)
-            _LOGGER.info("PhoneTrack entry unloaded successfully")
-    except Exception as err:  # pylint: disable=broad-except
-        _LOGGER.exception("Error unloading PhoneTrack entry: %s", err)
-        return False
-
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unload_ok:
+        hass.data[DOMAIN].pop(entry.entry_id)
     return unload_ok
 
 
 async def async_update_options(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Update options."""
-    _LOGGER.debug("Updating PhoneTrack options for entry: %s", entry.entry_id)
+    """Reload the config entry when it is updated."""
     await hass.config_entries.async_reload(entry.entry_id)
 
 
@@ -62,28 +54,26 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
 
     if entry.version > 1:
-        # We don't support older versions than 1
+        # We don't support newer major versions than 1
         _LOGGER.error("Unsupported entry version: %s", entry.version)
         return False
 
     if entry.version == 1 and entry.minor_version < 1:
         # Migrate from legacy format to new format
-        _LOGGER.debug("Migrating from version 1.0 to 1.1")
         new_data = {**entry.data}
 
         # Add default reconnect interval if not present
-        from .const import CONF_DEVICES, CONF_RECONNECT_INTERVAL, DEFAULT_RECONNECT_INTERVAL
-
         if CONF_RECONNECT_INTERVAL not in new_data:
             new_data[CONF_RECONNECT_INTERVAL] = DEFAULT_RECONNECT_INTERVAL
             _LOGGER.debug("Added default reconnect interval")
 
-        # Convert devices from string to list if needed (for legacy format)
+        # Convert devices from comma separated string to list (legacy format)
         devices = new_data.get(CONF_DEVICES, [])
         if isinstance(devices, str):
-            # Split the string by comma and strip whitespace
-            new_data[CONF_DEVICES] = [d.strip() for d in devices.split(",") if d.strip()]
-            _LOGGER.debug("Converted devices string to list: %s", new_data[CONF_DEVICES])
+            new_data[CONF_DEVICES] = [
+                device.strip() for device in devices.split(",") if device.strip()
+            ]
+            _LOGGER.debug("Converted devices string to list")
 
         hass.config_entries.async_update_entry(
             entry,

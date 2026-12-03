@@ -1,0 +1,42 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "description": "Connect to a PhoneTrack (Nextcloud) server. A full URL or just the server name is accepted.",
+        "data": {
+          "name": "Name",
+          "url": "URL",
+          "token": "Token",
+          "verify_ssl": "Verify SSL certificate",
+          "reconnect_interval": "Reconnect interval (seconds)",
+          "update_time_minutes": "Update interval (minutes)",
+          "update_time_seconds": "Update interval (seconds)",
+          "max_gps_accuracy": "Maximum GPS accuracy (meters)"
+        }
+      },
+      "reconfigure": {
+        "description": "Reconfigure the PhoneTrack connection.",
+        "data": {
+          "name": "Name",
+          "url": "URL",
+          "token": "Token",
+          "verify_ssl": "Verify SSL certificate",
+          "reconnect_interval": "Reconnect interval (seconds)",
+          "update_time_minutes": "Update interval (minutes)",
+          "update_time_seconds": "Update interval (seconds)",
+          "max_gps_accuracy": "Maximum GPS accuracy (meters)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect to the PhoneTrack server. Check the URL, the token and whether the server is reachable.",
+      "invalid_url": "Invalid URL. Enter the server URL, e.g. https://nextcloud.example.com.",
+      "unknown": "Unexpected error. Check the logs for details."
+    },
+    "abort": {
+      "no_entry_id": "Reconfiguration started without a config entry.",
+      "entry_not_found": "The config entry to reconfigure was not found.",
+      "reconfigure_successful": "PhoneTrack was reconfigured successfully."
+    }
+  }
+}

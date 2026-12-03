@@ -1,29 +1,34 @@
 """Support for PhoneTrack sensor entities."""
+
+from __future__ import annotations
+
 import logging
-from typing import Any
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
     SensorEntityDescription,
+    SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import CONF_DEVICES, DOMAIN
 from .device_tracker import PhoneTrackDataUpdateCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
-# Sensor entity description for battery level
+# Sensor entity descriptions for PhoneTrack devices
 SENSOR_DESCRIPTIONS = (
     SensorEntityDescription(
         key="batterylevel",
         name="Battery Level",
         device_class=SensorDeviceClass.BATTERY,
         native_unit_of_measurement="%",
+        state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:battery",
     ),
 )
@@ -34,12 +39,9 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Set up PhoneTrack sensor from a config entry."""
-    _LOGGER.debug("Setting up PhoneTrack sensors")
-
-    # Get configuration from config entry
-    config = entry.data
-    devices = config.get("devices", [])
+    """Set up PhoneTrack sensors from a config entry."""
+    coordinator: PhoneTrackDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
+    devices = entry.data.get(CONF_DEVICES, [])
 
     _LOGGER.debug("Configured devices: %s", devices)
 
@@ -47,32 +49,22 @@ async def async_setup_entry(
         _LOGGER.warning("No devices configured, no sensor entities will be created")
         return
 
-    # Create coordinator for managing updates
-    coordinator = PhoneTrackDataUpdateCoordinator(hass, config)
-
-    # Create sensor entity for each device
-    entities = []
-    for device in devices:
-        _LOGGER.debug("Creating sensor entity for device: %s", device)
-        for description in SENSOR_DESCRIPTIONS:
-            entities.append(
-                PhoneTrackSensor(
-                    coordinator,
-                    device,
-                    description,
-                    entry.entry_id,
-                )
-            )
-
-    _LOGGER.info("Adding %d sensor entities", len(entities))
-    async_add_entities(entities, True)
+    async_add_entities(
+        [
+            PhoneTrackSensor(coordinator, device, description, entry.entry_id)
+            for device in devices
+            for description in SENSOR_DESCRIPTIONS
+        ],
+        True,
+    )
 
 
-class PhoneTrackSensor(CoordinatorEntity, SensorEntity):
+class PhoneTrackSensor(
+    CoordinatorEntity[PhoneTrackDataUpdateCoordinator], SensorEntity
+):
     """A sensor entity using PhoneTrack data (battery level)."""
 
     _attr_has_entity_name = True
-    _attr_entity_registry_enabled_default = True
 
     def __init__(
         self,
@@ -86,37 +78,21 @@ class PhoneTrackSensor(CoordinatorEntity, SensorEntity):
         self.device = device
         self.entity_description = description
         self._attr_unique_id = f"{entry_id}_{device}_{description.key}"
-        self._attr_device_info = {
-            "identifiers": {(DOMAIN, f"{entry_id}_{device}")},
-            "name": device,
-            "manufacturer": "PhoneTrack",
-        }
-        _LOGGER.debug(
-            "Initialized PhoneTrackSensor for %s with unique_id: %s",
-            device,
-            self._attr_unique_id,
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, f"{entry_id}_{device}")},
+            name=device,
+            manufacturer="PhoneTrack",
         )
-
-    @property
-    def available(self) -> bool:
-        """Return if entity is available."""
-        return self.coordinator.last_update_success
 
     @property
     def native_value(self) -> int | None:
         """Return the value of the sensor."""
-        if self.coordinator.data is None:
+        if (data := self.coordinator.data) is None or self.device not in data:
             return None
-        if self.device not in self.coordinator.data:
+        value = data[self.device].get(self.entity_description.key)
+        if value is None:
             return None
-        return self.coordinator.data[self.device].get(self.entity_description.key)
-
-    @callback
-    def _async_update_attrs(self) -> None:
-        """Update attributes from coordinator data."""
-        self.async_write_ha_state()
-
-    async def async_added_to_hass(self) -> None:
-        """When entity is added to hass."""
-        await super().async_added_to_hass()
-        self._async_update_attrs()
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None

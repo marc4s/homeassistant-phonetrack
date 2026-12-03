@@ -1,6 +1,8 @@
-"""Support for PhoneTrack device tracking using modern API."""
+"""Support for PhoneTrack device tracking."""
+
+from __future__ import annotations
+
 import logging
-import urllib.parse
 from datetime import timedelta
 from typing import Any
 
@@ -8,6 +10,7 @@ import requests
 from homeassistant.components.device_tracker import TrackerEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
@@ -30,20 +33,20 @@ from .const import (
     DEFAULT_UPDATE_TIME_SECONDS,
     DEFAULT_VERIFY_SSL,
     DOMAIN,
+    MIN_UPDATE_INTERVAL,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
-# Mapping from old config keys to new config entry data keys
-CONFIG_KEYS = [
-    CONF_DEVICES,
-    CONF_TOKEN,
-    CONF_URL,
-    CONF_MAX_GPS_ACCURACY,
-    CONF_UPDATE_TIME_MINUTES,
-    CONF_UPDATE_TIME_SECONDS,
-    CONF_RECONNECT_INTERVAL,
-]
+
+def _to_float(value: Any, default: float | None = None) -> float | None:
+    """Convert a value to float, return default when it is not a number."""
+    if value is None:
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
 
 async def async_setup_entry(
@@ -52,16 +55,11 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up PhoneTrack device tracker from a config entry."""
-    _LOGGER.debug("Setting up PhoneTrack device tracker")
-    _LOGGER.debug("Entry data: %s", entry.data)
-
-    # Get configuration from config entry
-    config = entry.data
-    devices = config.get(CONF_DEVICES, [])
+    coordinator: PhoneTrackDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
+    devices = entry.data.get(CONF_DEVICES, [])
 
     _LOGGER.debug("Configured devices: %s", devices)
 
-    # Validate devices list
     if not devices:
         _LOGGER.warning("No devices configured, no entities will be created")
         return
@@ -70,165 +68,142 @@ async def async_setup_entry(
         _LOGGER.error("Devices must be a list, got %s", type(devices))
         return
 
-    # Create coordinator for managing updates
-    _LOGGER.debug("Creating DataUpdateCoordinator")
-    coordinator = PhoneTrackDataUpdateCoordinator(hass, config)
-
-    # Create entity for each device
-    entities = []
-    for device in devices:
-        _LOGGER.debug("Creating entity for device: %s", device)
-        entities.append(PhoneTrackDevice(coordinator, device, entry.entry_id))
-
-    _LOGGER.info("Adding %d device tracker entities", len(entities))
-    async_add_entities(entities, True)
+    async_add_entities(
+        [PhoneTrackDevice(coordinator, device, entry.entry_id) for device in devices],
+        True,
+    )
 
 
-async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Migrate old config entry to new format."""
-    _LOGGER.debug("Migrating from entry version %s", entry.version)
-
-    if entry.version == 1:
-        # Migrate from legacy platform format to config entry
-        # This handles migration from the old setup_scanner approach
-        new_data = {**entry.data}
-
-        # Add default reconnect interval if not present
-        if CONF_RECONNECT_INTERVAL not in new_data:
-            new_data[CONF_RECONNECT_INTERVAL] = DEFAULT_RECONNECT_INTERVAL
-
-        # Update the config entry
-        hass.config_entries.async_update_entry(
-            entry,
-            data=new_data,
-            version=entry.version,
-            minor_version=entry.minor_version + 1,
-        )
-
-        _LOGGER.debug("Migration to entry version %s successful", entry.version)
-
-    return True
-
-
-class PhoneTrackDataUpdateCoordinator(DataUpdateCoordinator):
+class PhoneTrackDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Class to manage fetching PhoneTrack data from the server."""
 
-    def __init__(
-        self,
-        hass: HomeAssistant,
-        config: dict[str, Any],
-    ) -> None:
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         """Initialize the coordinator."""
+        config = entry.data
+        update_interval = max(
+            timedelta(
+                minutes=config.get(
+                    CONF_UPDATE_TIME_MINUTES, DEFAULT_UPDATE_TIME_MINUTES
+                ),
+                seconds=config.get(
+                    CONF_UPDATE_TIME_SECONDS, DEFAULT_UPDATE_TIME_SECONDS
+                ),
+            ),
+            MIN_UPDATE_INTERVAL,
+        )
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=entry,
             name=DOMAIN,
-            update_interval=timedelta(
-                minutes=config.get(CONF_UPDATE_TIME_MINUTES, DEFAULT_UPDATE_TIME_MINUTES),
-                seconds=config.get(CONF_UPDATE_TIME_SECONDS, DEFAULT_UPDATE_TIME_SECONDS),
-            ),
+            update_interval=update_interval,
         )
-        self.config = config
-        self.url = config[CONF_URL]
-        self.token = config[CONF_TOKEN]
-        self.devices = config.get(CONF_DEVICES, [])
-        self.max_gps_accuracy = config.get(
+        self.url: str = config[CONF_URL]
+        self.token: str = config[CONF_TOKEN]
+        self.devices: list[str] = config.get(CONF_DEVICES, [])
+        self.max_gps_accuracy: float | None = config.get(
             CONF_MAX_GPS_ACCURACY, DEFAULT_MAX_GPS_ACCURACY
         )
-        self.reconnect_interval = config.get(
-            CONF_RECONNECT_INTERVAL, DEFAULT_RECONNECT_INTERVAL
+        self.reconnect_interval: timedelta = max(
+            timedelta(
+                seconds=config.get(CONF_RECONNECT_INTERVAL, DEFAULT_RECONNECT_INTERVAL)
+            ),
+            MIN_UPDATE_INTERVAL,
         )
-        self.verify_ssl = config.get(CONF_VERIFY_SSL, DEFAULT_VERIFY_SSL)
-        _LOGGER.debug("verify_ssl set to: %s", self.verify_ssl)
-        self._connected = True  # Start assuming connected
-        _LOGGER.debug(
-            "Coordinator initialized with URL: %s, devices: %s, verify_ssl: %s",
-            self.url,
-            self.devices,
-            self.verify_ssl,
-        )
+        self.verify_ssl: bool = config.get(CONF_VERIFY_SSL, DEFAULT_VERIFY_SSL)
+        self._base_update_interval = update_interval
+        self._connected = True
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Update data from the PhoneTrack server."""
-        _LOGGER.debug("Updating data from PhoneTrack server")
-        import asyncio
 
-        # Use asyncio.to_thread for sync requests
-        def fetch_data():
-            # Ensure the URL ends with /getlastpositions/ before appending token
-            url = self.url
-            if not url.endswith("/getlastpositions") and not url.endswith("/getlastpositions/"):
-                url = url.rstrip("/") + "/getlastpositions"
-            
-            # Build the full URL by appending the token
-            url_full = url.rstrip("/") + "/" + self.token
-            _LOGGER.debug("Fetching data from: %s", url_full)
-            response = requests.get(url_full, timeout=30, verify=self.verify_ssl)
+        def fetch_data() -> dict[str, Any]:
+            """Fetch the latest positions from the PhoneTrack server."""
+            url = self.url.rstrip("/")
+            if not url.endswith("/getlastpositions"):
+                url += "/getlastpositions"
+            # Never log the full URL: it contains the token as last path part
+            _LOGGER.debug("Fetching data from %s", url)
+            response = requests.get(
+                f"{url}/{self.token}", timeout=30, verify=self.verify_ssl
+            )
             response.raise_for_status()
             return response.json()
 
         try:
-            data = await asyncio.to_thread(fetch_data)
-
-            # Check if the response contains the expected token data
-            if self.token not in data:
-                _LOGGER.error(
-                    "Server response does not contain expected token data: %s", self.token
-                )
-                raise UpdateFailed(f"Missing token data in server response")
-
-            _LOGGER.debug("Successfully updated data for %d devices", len(data[self.token]))
-            return data[self.token]
-
+            data = await self.hass.async_add_executor_job(fetch_data)
         except requests.exceptions.RequestException as err:
-            # Handle connection errors
-            if self._connected:
-                _LOGGER.warning(
-                    "Cannot connect to PhoneTrack server (will retry in %ds): %s",
-                    self.reconnect_interval,
-                    err,
-                )
-                self._connected = False
-            else:
-                _LOGGER.debug(
-                    "Still disconnected from PhoneTrack server (retry in %ds): %s",
-                    self.reconnect_interval,
-                    err,
-                )
-
+            self._async_set_connected(False, err)
             raise UpdateFailed(f"Error fetching PhoneTrack data: {err}") from err
+        except ValueError as err:
+            # Server answered but not with valid JSON
+            self._async_set_connected(True)
+            raise UpdateFailed(
+                f"Invalid JSON data from PhoneTrack server: {err}"
+            ) from err
+
+        self._async_set_connected(True)
+
+        if self.token not in data:
+            _LOGGER.error("Server response does not contain expected token data")
+            raise UpdateFailed("Missing token data in server response")
+
+        _LOGGER.debug(
+            "Successfully updated data for %d devices", len(data[self.token])
+        )
+        return data[self.token]
+
+    def _async_set_connected(self, connected: bool, err: Exception | None = None) -> None:
+        """Switch between the normal and the reconnect update interval."""
+        if connected == self._connected:
+            if not connected:
+                _LOGGER.debug(
+                    "Still disconnected from PhoneTrack server (retry in %s): %s",
+                    self.reconnect_interval,
+                    err,
+                )
+            return
+
+        self._connected = connected
+        if connected:
+            _LOGGER.info("Reconnected to PhoneTrack server")
+            self.update_interval = self._base_update_interval
+        else:
+            _LOGGER.warning(
+                "Cannot connect to PhoneTrack server (will retry in %s): %s",
+                self.reconnect_interval,
+                err,
+            )
+            self.update_interval = self.reconnect_interval
 
 
-class PhoneTrackDevice(CoordinatorEntity, TrackerEntity):
+class PhoneTrackDevice(CoordinatorEntity[PhoneTrackDataUpdateCoordinator], TrackerEntity):
     """A device tracker using PhoneTrack data."""
 
     _attr_has_entity_name = True
     _attr_name = None
-    _attr_tracker_source_type = "gps"
-    _attr_tracking_type = "position"
 
     def __init__(
-        self, coordinator: PhoneTrackDataUpdateCoordinator, device: str, entry_id: str
+        self,
+        coordinator: PhoneTrackDataUpdateCoordinator,
+        device: str,
+        entry_id: str,
     ) -> None:
         """Initialize the device tracker."""
         super().__init__(coordinator)
         self.device = device
         self._attr_unique_id = f"{entry_id}_{device}"
-        self._attr_device_info = {
-            "identifiers": {(DOMAIN, self._attr_unique_id)},
-            "name": device,
-            "manufacturer": "PhoneTrack",
-        }
-        _LOGGER.debug(
-            "Initialized PhoneTrackDevice for %s with unique_id: %s",
-            device,
-            self._attr_unique_id,
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, self._attr_unique_id)},
+            name=device,
+            manufacturer="PhoneTrack",
         )
 
-    @property
-    def available(self) -> bool:
-        """Return if entity is available."""
-        return self.coordinator.last_update_success
+    def _device_data(self) -> dict[str, Any] | None:
+        """Return the data of the tracked device, if available."""
+        if self.coordinator.data is None:
+            return None
+        return self.coordinator.data.get(self.device)
 
     @property
     def in_zones(self) -> list[str] | None:
@@ -240,68 +215,47 @@ class PhoneTrackDevice(CoordinatorEntity, TrackerEntity):
     @property
     def latitude(self) -> float | None:
         """Return latitude value of the device."""
-        if self.coordinator.data is None:
+        if (data := self._device_data()) is None:
             return None
-        if self.device not in self.coordinator.data:
-            return None
-        lat = self.coordinator.data[self.device].get("lat")
-        return float(lat) if lat is not None else None
+        return _to_float(data.get("lat"))
 
     @property
     def longitude(self) -> float | None:
         """Return longitude value of the device."""
-        if self.coordinator.data is None:
+        if (data := self._device_data()) is None:
             return None
-        if self.device not in self.coordinator.data:
-            return None
-        lon = self.coordinator.data[self.device].get("lon")
-        return float(lon) if lon is not None else None
+        return _to_float(data.get("lon"))
 
     @property
     def location_accuracy(self) -> float:
         """Return the gps accuracy of the device."""
-        if self.coordinator.data is None:
+        if (data := self._device_data()) is None:
             return 0
-        if self.device not in self.coordinator.data:
-            return 0
-        return self.coordinator.data[self.device].get("accuracy", 0)
+        return _to_float(data.get("accuracy"), 0.0)
 
     @callback
-    def _async_update_attrs(self) -> None:
-        """Update attributes from coordinator data."""
-        if self.coordinator.data is None:
-            _LOGGER.debug("Coordinator data is None, skipping update for %s", self.device)
-            return
-        if self.device not in self.coordinator.data:
-            _LOGGER.debug(
-                "Device %s not in coordinator data, skipping update", self.device
-            )
-            return
+    def _handle_coordinator_update(self) -> None:
+        """Handle updated data from the coordinator.
 
-        device_data = self.coordinator.data[self.device]
-
-        # Check GPS accuracy if configured
+        Skips writing the state when the fix is less accurate than configured,
+        so the previous (better) position is kept.
+        """
+        data = self._device_data()
         max_accuracy = self.coordinator.max_gps_accuracy
-        if (
-            max_accuracy is not None
-            and device_data.get("accuracy", 0) > max_accuracy
-        ):
-            _LOGGER.info(
-                "Skipping update for %s because GPS accuracy (%s) is not met (max: %s)",
-                self.device,
-                device_data.get("accuracy"),
-                max_accuracy,
-            )
-            return
+        if data is not None and max_accuracy is not None:
+            accuracy = _to_float(data.get("accuracy"), 0.0)
+            if accuracy > max_accuracy:
+                _LOGGER.info(
+                    "Skipping update for %s because GPS accuracy (%s) is not met (max: %s)",
+                    self.device,
+                    data.get("accuracy"),
+                    max_accuracy,
+                )
+                return
 
-        _LOGGER.debug("Updated attributes for %s", self.device)
         self.async_write_ha_state()
 
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass."""
         await super().async_added_to_hass()
-        self._async_update_attrs()
-
-    async def async_update(self) -> None:
-        """Update the entity."""
-        await self.coordinator.async_request_refresh()
+        self._handle_coordinator_update()
