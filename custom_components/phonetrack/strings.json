@@ -30,7 +30,7 @@
     },
     "error": {
       "cannot_connect": "Failed to connect to the PhoneTrack server. Check the URL, the token and whether the server is reachable.",
-      "invalid_url": "Invalid URL. Enter the server URL, e.g. https://nextcloud.example.com.",
+      "invalid_url": "Invalid URL. Enter the URL of your PhoneTrack server, including the scheme.",
       "unknown": "Unexpected error. Check the logs for details."
     },
     "abort": {
